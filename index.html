@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#000000" />
+<meta name="description" content="A portrait assembled from animated digits." />
+<title>Portrait — Digits</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; touch-action: none; }
+  .vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(110% 85% at 50% 48%, transparent 50%, rgba(0, 0, 0, .6) 82%, #000 100%);
+  }
+  .grain { position: fixed; inset: -50%; pointer-events: none; opacity: .07; mix-blend-mode: screen; animation: grain .9s steps(6) infinite; }
+  @keyframes grain { 0% { transform: translate(0, 0); } 33% { transform: translate(-3%, 2%); } 66% { transform: translate(2%, -3%); } 100% { transform: translate(0, 0); } }
+  .fade { position: fixed; inset: 0; background: #000; pointer-events: none; transition: opacity 1.8s ease; }
+  .fade.gone { opacity: 0; }
+  #replay {
+    position: fixed; right: max(20px, env(safe-area-inset-right)); bottom: max(20px, env(safe-area-inset-bottom));
+    width: 48px; height: 48px; border-radius: 50%; padding: 0; cursor: pointer;
+    border: 1px solid rgba(255, 255, 255, .28); background: rgba(20, 20, 20, .4);
+    -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    color: #eee; display: grid; place-items: center;
+    opacity: 0; transform: scale(.85); pointer-events: none;
+    transition: opacity .9s ease, transform .9s ease, background .3s;
+  }
+  #replay.show { opacity: .85; transform: scale(1); pointer-events: auto; }
+  #replay:hover { background: rgba(60, 60, 60, .5); }
+  #replay svg { width: 20px; height: 20px; }
+</style>
+<script type="importmap">
+  { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<canvas class="grain" id="grain" width="256" height="256"></canvas>
+<div class="vignette"></div>
+<div class="fade" id="fade"></div>
+<button id="replay" aria-label="Replay">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 4v5h5" />
+  </svg>
+</button>
+<script type="module">
+import * as THREE from 'three';
+
+/* ---------------------------------------------------------------
+   A portrait, drawn only with digits.
+   The digits fly in from both sides and build the picture, then the
+   camera frames both eyes, moves into one, across to the other eye, and pulls back.
+   Every digit stays the same size on screen the whole way: the zoom
+   path is known in advance, so finer layers of digits are planned
+   from it and hand over exactly as the camera gets closer.
+---------------------------------------------------------------- */
+
+const QS = new URLSearchParams(location.search);
+const MOBILE = matchMedia('(pointer: coarse)').matches || Math.min(innerWidth, innerHeight) < 600;
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, MOBILE ? 1.75 : 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.05, 2000);
+camera.aspect = innerWidth / innerHeight; camera.fov = camera.aspect < 1 ? 42 : 35; camera.updateProjectionMatrix();
+
+let seed = 11;
+const rnd = () => { seed |= 0; seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+const sm = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+const load = (src) => new Promise((ok, fail) => { const im = new Image(); im.onload = () => ok(im); im.onerror = fail; im.src = src; });
+
+/* ---------- the photo, in picture units: 100 wide ---------- */
+const PHOTO = await load('smile-detail.png');              // the photo with local contrast lifted, so lashes, brows and irises read
+const PW = 100, PH = 100 * PHOTO.height / PHOTO.width;
+const HIS = { x: 42.0, y: 23.5, iris: [42.0, 23.5], r: 2.0 };   // the left eye (left in the picture)
+const HER = { x: 57.0, y: 23.5, iris: [57.0, 23.5], r: 2.0 };   // the right eye
+const toWorld = (x, y) => [x - PW / 2, PH / 2 - y, 0];
+
+const cv = document.createElement('canvas'); cv.width = PHOTO.width; cv.height = PHOTO.height;
+const cg = cv.getContext('2d', { willReadFrequently: true });
+cg.drawImage(PHOTO, 0, 0);
+const PX = cg.getImageData(0, 0, cv.width, cv.height).data;
+const MASKI = await load('smile-mask.png');                // the bright sky between the faces, dimmed
+cg.drawImage(MASKI, 0, 0, cv.width, cv.height);
+const MK = cg.getImageData(0, 0, cv.width, cv.height).data;
+const SX = cv.width / PW;
+function maskAt(x, y) {
+  const px = Math.min(cv.width - 1, Math.max(0, Math.round(x * SX))), py = Math.min(cv.height - 1, Math.max(0, Math.round(y * SX)));
+  return MK[(py * cv.width + px) * 4] / 255;
+}
+// a tone stretch from the faces alone
+let lo = 0, hi = 1; { const h = new Array(256).fill(0); let n = 0;
+  for (let i = 0; i < PX.length; i += 8) if (MK[i] > 200) { h[Math.round(0.3 * PX[i] + 0.59 * PX[i + 1] + 0.11 * PX[i + 2])]++; n++; }
+  let a = 0, got = false; for (let v = 0; v < 256; v++) { a += h[v]; if (!got && a > n * 0.01) { lo = v / 255; got = true; } if (a > n * 0.997) { hi = v / 255; break; } } }
+function lumAt(x, y, r) {                                  // averaged over a small square of the photo (r in picture units)
+  const rr = Math.max(1, Math.round(r * SX)), cx = Math.round(x * SX), cy = Math.round(y * SX);
+  let s = 0, n = 0; const stp = Math.max(1, rr >> 1);
+  for (let j = -rr; j <= rr; j += stp) for (let i = -rr; i <= rr; i += stp) {
+    const px = Math.min(cv.width - 1, Math.max(0, cx + i)), py = Math.min(cv.height - 1, Math.max(0, cy + j)), k = (py * cv.width + px) * 4;
+    s += 0.3 * PX[k] + 0.59 * PX[k + 1] + 0.11 * PX[k + 2]; n++;
+  }
+  return Math.min(1, Math.max(0, (s / n / 255 - lo) / (hi - lo)));
+}
+
+/* ---------- the camera path ---------- */
+const END = 22;                                            // the picture is built and we are in his eye
+const hisW = toWorld(HIS.x, HIS.y), herW = toWorld(HER.x, HER.y), midW = toWorld(50, PH / 2);
+const EYE_BOX = [23, 13];
+const bothW = toWorld(49.5, 23.5), faceW = toWorld(50, 40);
+const SHOTS = [
+  { t: 0,        at: [midW[0], midW[1], 0], box: [104, 104], yaw: -0.14, pitch: 0.03 },
+  { t: 10,       at: [midW[0], midW[1], 0], box: [100, 100], yaw: 0.05, pitch: 0.0 },
+  { t: END,      at: [bothW[0], bothW[1], 0], box: [36, 20], yaw: 0.0, pitch: 0.0 },     // both eyes
+  { t: END + 5,  at: [bothW[0] + 0.3, bothW[1], 0], box: [34, 19], yaw: 0.0, pitch: 0.0 },
+  { t: END + 11, at: [hisW[0], hisW[1], 0], box: EYE_BOX, yaw: 0.0, pitch: 0.0 },        // into the left eye
+  { t: END + 18, at: [herW[0], herW[1], 0], box: EYE_BOX, yaw: 0.0, pitch: 0.0 },        // across to the other eye
+  { t: END + 26, at: [faceW[0], faceW[1], 0], box: [66, 66], yaw: 0.0, pitch: 0.0 },   // back out: the portrait
+];
+const T_END = END + 26;
+const ease = (x) => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+function fitDistance(box) {
+  const tv = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+  const tall = camera.aspect < 1;
+  const w = tall ? box[0] * (box[0] < 25 ? 0.62 : box[0] < 50 ? 1.0 : 0.8) : box[0];      // phones: the eye fills the width
+  return Math.max(tall ? 0 : box[1] / (2 * tv), w / (2 * tv * camera.aspect));
+}
+const at = new THREE.Vector3(), vA = new THREE.Vector3(), vB = new THREE.Vector3();
+let camD = 100;
+function placeCamera(t) {
+  let i = 0; while (i < SHOTS.length - 2 && t > SHOTS[i + 1].t) i++;
+  const a = SHOTS[i], b = SHOTS[i + 1], zoom = i === 1;
+  const raw = THREE.MathUtils.clamp((t - a.t) / (b.t - a.t), 0, 1);
+  // the long push: constant speed in log-distance (feels like a steady dolly), eased at both ends
+  const f = zoom ? (raw < 0.12 ? raw * raw / 0.24 : raw > 0.88 ? 0.88 - (1 - raw) * (1 - raw) / 0.24 : raw - 0.06) / 0.88 : ease(raw);
+  const aim = zoom ? sm(0, 0.45, f) : f;
+  at.copy(vA.set(...a.at)).lerp(vB.set(...b.at), aim);
+  const d = Math.exp(THREE.MathUtils.lerp(Math.log(fitDistance(a.box)), Math.log(fitDistance(b.box)), f));
+  let yaw = THREE.MathUtils.lerp(a.yaw, b.yaw, f), pitch = THREE.MathUtils.lerp(a.pitch, b.pitch, f);
+  if (t > END) { yaw += Math.sin((t - END) * 0.21) * 0.02; pitch += Math.sin((t - END) * 0.27) * 0.01; }
+  camera.position.set(at.x + Math.sin(yaw) * Math.cos(pitch) * d, at.y + Math.sin(pitch) * d, at.z + Math.cos(yaw) * Math.cos(pitch) * d);
+  camera.lookAt(at);
+  camD = d;
+}
+
+/* ---------- the layers of digits, planned from the path ----------
+   One digit size on screen, start to end. Each time the camera gets R times closer, a layer
+   with digits R times smaller (R times denser) fades in exactly as the coarser one fades out.
+   Each layer only covers what is on screen while it is needed. */
+const BUF_H = innerHeight * renderer.getPixelRatio();
+const SCALE0 = BUF_H / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
+const DIGIT_PX = (MOBILE ? 6.2 : 7.5) * renderer.getPixelRatio();   // one readable digit size, start to end (device pixels)
+const PATH = [];
+for (let t = 0; t <= T_END + 0.001; t += 0.05) {
+  placeCamera(t);
+  const hh = camD * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2), hw = hh * camera.aspect;
+  PATH.push({ d: camD, box: [at.x + PW / 2 - hw, PH / 2 - at.y - hh, at.x + PW / 2 + hw, PH / 2 - at.y + hh] });
+}
+const D0 = Math.max(...PATH.map((p) => p.d)), D1 = Math.min(...PATH.map((p) => p.d));
+const STEP0 = DIGIT_PX * D0 / (1.18 * SCALE0);
+const N_LEVELS = Math.max(1, Math.ceil(Math.log(D0 / D1) / Math.log(1.45) - 0.15));
+const RATIO = Math.pow(D0 / D1, 1 / N_LEVELS);
+// each finer layer lives only where the camera looks while it is needed: a coverage map on a
+// 0.5-unit grid, made from every view along the path, with a soft edge so a layer never ends in a line
+const GS = 0.5, GW = Math.ceil(PW / GS) + 1, GH = Math.ceil(PH / GS) + 1;
+const LAYERS = [{ step: STEP0 }];
+for (let k = 1; k <= N_LEVELS; k++) {
+  const dMax = D0 / Math.pow(RATIO, k - 0.8) * 1.03;        // from when the coarser layer starts to hand over
+  const grid = new Float32Array(GW * GH);
+  for (const p of PATH) if (p.d <= dMax) {
+    const b = p.box, mx = (b[2] - b[0]) * 0.06 + 1.5, my = (b[3] - b[1]) * 0.06 + 1.5;
+    const i0 = Math.max(0, Math.floor((b[0] - mx) / GS)), i1 = Math.min(GW - 1, Math.ceil((b[2] + mx) / GS));
+    const j0 = Math.max(0, Math.floor((b[1] - my) / GS)), j1 = Math.min(GH - 1, Math.ceil((b[3] + my) / GS));
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) grid[j * GW + i] = 1;
+  }
+  // distance (in grid cells) to the nearest uncovered cell, two-pass chamfer
+  const D = new Float32Array(GW * GH);
+  for (let j = 0; j < GH; j++) for (let i = 0; i < GW; i++) { const q = j * GW + i;
+    D[q] = grid[q] ? Math.min(i ? D[q - 1] + 1 : 1, j ? D[q - GW] + 1 : 1) : 0; }
+  for (let j = GH - 1; j >= 0; j--) for (let i = GW - 1; i >= 0; i--) { const q = j * GW + i;
+    if (D[q]) D[q] = Math.min(D[q], i < GW - 1 ? D[q + 1] + 1 : 1, j < GH - 1 ? D[q + GW] + 1 : 1); }
+  LAYERS.push({ step: STEP0 / Math.pow(RATIO, k), D });
+}
+// how much the next (finer) layer owns a spot: 1 deep inside its coverage, easing to 0 at the edge
+const coverW = (level, x, y) => {
+  const nb = LAYERS[level + 1]; if (!nb) return 0;
+  const i = Math.round(x / GS), j = Math.round(y / GS);
+  if (i < 0 || j < 0 || i >= GW || j >= GH) return 0;
+  return sm(0, 3.0 / GS, nb.D[j * GW + i]);                  // a 3-unit soft edge
+};
+const irisIn = (x, y) => Math.min(Math.hypot(x - HIS.iris[0], y - HIS.iris[1]) / HIS.r, Math.hypot(x - HER.iris[0], y - HER.iris[1]) / HER.r);
+
+const P = [], S = [], I = [], M = [], F = [];
+LAYERS.forEach((L, level) => {
+  const st = L.step, b = [0, 0, PW, PH];
+  let row = 0;
+  for (let y = b[1]; y <= b[3]; y += st * 1.15, row++) {          // lines of text
+    for (let x = b[0] + (row % 2) * st * 0.4; x <= b[2]; x += st * 0.8) {   // monospaced columns
+      const own = level > 0 ? coverW(level - 1, x, y) : 1;     // only where the coarser layer hands over
+      if (own <= 0.002) continue;
+      const mk = maskAt(x, y);
+      const v = lumAt(x, y, st * 0.5);
+      let lum = Math.min(1, Math.pow(v, 1.3) * 1.1) * (0.95 + rnd() * 0.1);   // deeper darks: eyes, brows and lips stand out
+      const ir = irisIn(x, y);
+      if (ir < 1.1) lum = Math.min(1, lum * (1 + 0.35 * sm(1.1, 0.7, ir)));   // the irises glow a little, the same at every layer
+      const edge = Math.min(1, Math.min(x, PW - x, y * 1.3, PH - y) / 5);
+      const lumE = lum * Math.pow(mk, 1.2) * Math.pow(edge, 1.4);
+      if (lumE < 0.04) continue;
+      const w = toWorld(x, y);
+      // each face rounds gently toward you; the eyeballs a little more
+      w[2] = 3.0 * Math.max(0, 1 - Math.hypot((x - 52) / 0.85, y - 40) / 30) + 0.8 * Math.max(0, 1 - Math.hypot((x - 50) / 1.4, y - 55) / 45)
+           + 0.35 * Math.sqrt(Math.max(0, 1 - ir * ir));
+      P.push(...w);
+      const side = -1;                                                    // every digit flies in from the left
+      S.push(side * (PW * 0.5 + 15 + rnd() * 60), w[1] * 0.4 + (rnd() - 0.5) * 60, w[2] + 10 + rnd() * 50);
+      const delay = (1 - x / PW) * 0.38 + rnd() * 0.18;        // the far (right) side lands first, so the picture fills in toward the left
+      I.push(delay, rnd(), Math.min(1, lumE), level);
+      M.push(st * 1.35, coverW(level, x, y), Math.floor(rnd() * 10), level > 0 ? RATIO : 0);
+      F.push(own);
+    }
+  }
+});
+
+let DIGIT_INK = 0.3, RANK = [1, 7, 4, 2, 3, 5, 9, 6, 0, 8];
+function digitAtlas() {
+  const cell = 64, c = document.createElement('canvas'); c.width = cell * 10; c.height = cell;
+  const g = c.getContext('2d');
+  g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height);
+  g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = `700 ${cell * 0.9}px "SF Mono", Menlo, Consolas, "Courier New", monospace`;
+  for (let i = 0; i < 10; i++) g.fillText(String(i), i * cell + cell / 2, cell * 0.54);
+  const px = g.getImageData(0, 0, c.width, c.height).data;
+  let sum = 0; for (let i = 0; i < px.length; i += 4) sum += px[i];
+  DIGIT_INK = sum / (px.length / 4) / 255;
+  // how much light each digit gives, so tone picks the right one (1 is thin, 8 is dense)
+  const ink = [];
+  for (let d = 0; d < 10; d++) { let a = 0; for (let y = 0; y < cell; y++) for (let x = d * cell; x < (d + 1) * cell; x++) a += px[(y * c.width + x) * 4]; ink.push([a, d]); }
+  ink.sort((u, v) => u[0] - v[0]); RANK = ink.map((q) => q[1]);
+  const tex = new THREE.CanvasTexture(c);
+  tex.minFilter = THREE.LinearMipmapLinearFilter; tex.magFilter = THREE.LinearFilter;
+  return tex;
+}
+
+const geo = new THREE.BufferGeometry();
+geo.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
+geo.setAttribute('aStart', new THREE.Float32BufferAttribute(S, 3));
+geo.setAttribute('aInfo', new THREE.Float32BufferAttribute(I, 4));
+geo.setAttribute('aMeta', new THREE.Float32BufferAttribute(M, 4));
+geo.setAttribute('aOwn', new THREE.Float32BufferAttribute(F, 1));
+geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 500);
+// the hand-over: a layer fades out while its digits grow from DIGIT_PX*R^0.2 to DIGIT_PX*R^0.8,
+// and the finer one fades in over exactly the same stretch, so the screen always holds one size
+const H0 = DIGIT_PX * Math.pow(RATIO, 0.2) * 1.35 / 1.18, H1 = DIGIT_PX * Math.pow(RATIO, 0.8) * 1.35 / 1.18;
+const uniforms = {
+  uTime: { value: 0 }, uForm: { value: 0 }, uScale: { value: 1000 }, uWaveOn: { value: 0 }, uPulse: { value: 0 },
+  uRing: { value: new THREE.Vector2(hisW[0], hisW[1]) }, uDigits: { value: digitAtlas() },
+};
+uniforms.uRank = { value: RANK.slice() };
+const discK = DIGIT_INK / 0.46;
+const material = new THREE.ShaderMaterial({
+  uniforms, transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending,
+  vertexShader: /* glsl */`
+    attribute vec3 aStart; attribute vec4 aInfo; attribute vec4 aMeta; attribute float aOwn;
+    uniform float uRank[10];
+    uniform float uTime, uForm, uScale, uWaveOn, uPulse; uniform vec2 uRing;
+    varying float vAlpha; varying float vDigit; varying float vSize; varying float vLum;
+    void main() {
+      vec3 target = position;
+      // the wave: soft ripples roll across the picture, lifting the digits toward you as they pass
+      float wa = dot(target.xy, vec2(0.80, 0.60)) * 0.34 - uTime * 1.6;
+      float wb = dot(target.xy, vec2(-0.55, 0.83)) * 0.21 - uTime * 1.05;
+      float wave = (0.65 * sin(wa) + 0.35 * sin(wb)) * uWaveOn;
+      float crest = max(0.0, wave);
+      target.z += wave * 0.9;
+      // a ring of light from the eye we have arrived at
+      float r = length(target.xy - uRing);
+      float ring = exp(-pow((r - uPulse * 30.0) / 1.6, 2.0)) * step(0.001, uPulse) * (1.0 - uPulse);
+      target.z += ring * 1.0;
+      float p = clamp((uForm - aInfo.x) / 0.35, 0.0, 1.0);
+      float e = 1.0 - pow(1.0 - p, 3.0);
+      vec3 pos = mix(aStart, target, e);
+      float arc = sin(3.14159 * e), ph = aInfo.y * 6.2832;
+      pos.y += arc * (8.0 + 18.0 * aInfo.y) * sin(ph);
+      pos.z += arc * 14.0 * cos(ph);
+      pos.xy += (1.0 - e) * vec2(sin(uTime * 2.3 + ph * 3.0), cos(uTime * 3.1 + ph * 2.0)) * 1.6;
+      vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+      float dist = max(-mv.z, 0.01);
+      float px0 = aMeta.x * uScale / dist;                       // this digit's size on screen
+      float px = px0 * mix(2.2, 1.0, e);                         // flying digits are big and readable, shrinking as they land
+      float lum = aInfo.z * (1.0 + 0.35 * crest - 0.1 * max(0.0, -wave) + 0.8 * ring);
+      float alpha = max(lum, 0.35) * smoothstep(0.0, 0.08, p) * mix(0.9, 1.0, e) * mix(1.0, lum / max(lum, 0.35), e);
+      // hand-over between layers, by this digit's own size on screen
+      alpha *= 1.0 - aMeta.y * smoothstep(float(${H0.toFixed(3)}), float(${H1.toFixed(3)}), px0);
+      if (aMeta.w > 0.0) alpha *= aOwn * smoothstep(float(${H0.toFixed(3)}), float(${H1.toFixed(3)}), px0 * aMeta.w);
+      alpha *= smoothstep(0.8, 2.6, px);
+      if (alpha < 0.004 || mv.z > -0.05) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; return; }
+      float rate = mix(14.0, 0.18, e) + crest * 3.0 + ring * 8.0;
+      float counting = mod(aMeta.z + floor(uTime * rate + aInfo.y * 10.0), 10.0);
+      // settled digits are chosen by tone, like ASCII art: dense digits where it is bright, thin ones in shadow
+      float jit = fract(aInfo.y * 7.13 + floor(uTime * 0.35 + aInfo.y * 5.0) * 0.371) - 0.5;
+      int ri = int(clamp(floor(clamp(lum, 0.0, 1.0) * 9.99 + jit * 1.8), 0.0, 9.0));
+      float busy = max(1.0 - e, max(crest * 1.3, ring * 2.0));
+      float own = fract(aInfo.y * 13.7 + aMeta.z * 0.31);
+      float settled = own < 0.7 ? uRank[ri] : mod(aMeta.z + floor(uTime * 0.18 + aInfo.y * 10.0), 10.0);
+      vDigit = busy > 0.35 ? counting : settled;
+      vAlpha = alpha; vLum = lum;
+      vSize = min(px, 140.0);
+      gl_PointSize = vSize;
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: /* glsl */`
+    uniform sampler2D uDigits;
+    varying float vAlpha; varying float vDigit; varying float vSize; varying float vLum;
+    void main() {
+      vec2 c = gl_PointCoord - 0.5;
+      float disc = smoothstep(0.5, 0.25, length(c)) * ${discK.toFixed(4)};
+      float g = texture2D(uDigits, vec2((vDigit + clamp(gl_PointCoord.x, 0.02, 0.98)) / 10.0, 1.0 - gl_PointCoord.y)).r;
+      float k = smoothstep(5.5, 9.5, vSize);
+      float a = mix(disc, g, k) * vAlpha;
+      if (a < 0.01) discard;
+      gl_FragColor = vec4(vec3(0.86 + 0.14 * vLum) * min(1.0, a * 1.5), 1.0);
+    }`,
+});
+const points = new THREE.Points(geo, material);
+points.frustumCulled = false;
+scene.add(points);
+
+/* ---------- depth: a few faint digits drift far behind the picture ---------- */
+const ambientMat = (() => {
+  const N = MOBILE ? 260 : 480, AP = [], AI = [];
+  for (let k = 0; k < N; k++) {
+    AP.push(midW[0] + (rnd() - 0.5) * 140, midW[1] + (rnd() - 0.5) * 80, -8 - rnd() * 40);
+    AI.push(rnd(), rnd(), 0.05 + 0.12 * Math.pow(rnd(), 2), Math.floor(rnd() * 10));
+  }
+  const ag = new THREE.BufferGeometry();
+  ag.setAttribute('position', new THREE.Float32BufferAttribute(AP, 3));
+  ag.setAttribute('aInfo', new THREE.Float32BufferAttribute(AI, 4));
+  ag.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 500);
+  const am = new THREE.ShaderMaterial({
+    uniforms: { uTime: uniforms.uTime, uScale: uniforms.uScale, uDigits: uniforms.uDigits, uOn: { value: 0 } },
+    transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending,
+    vertexShader: /* glsl */`
+      attribute vec4 aInfo; uniform float uTime, uScale, uOn;
+      varying float vAlpha; varying float vDigit; varying float vSize; varying float vLum;
+      void main() {
+        vec3 p = position;
+        p.y += mod(uTime * (0.25 + aInfo.x * 0.4) + aInfo.y * 80.0, 80.0) - 40.0;
+        p.x += sin(uTime * 0.2 + aInfo.y * 20.0) * 1.5;
+        vec4 mv = modelViewMatrix * vec4(p, 1.0);
+        float px = 0.9 * uScale / max(-mv.z, 0.01);
+        vAlpha = aInfo.z * uOn * smoothstep(40.0, 20.0, abs(p.y - position.y)); vLum = 0.4;
+        vDigit = mod(aInfo.w + floor(uTime * 0.3 + aInfo.y * 10.0), 10.0);
+        vSize = min(px, 46.0);
+        gl_PointSize = vSize; gl_Position = projectionMatrix * mv;
+      }`,
+    fragmentShader: material.fragmentShader,
+  });
+  const ambient = new THREE.Points(ag, am); ambient.frustumCulled = false; ambient.renderOrder = -2;
+  scene.add(ambient);
+  return am;
+})();
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.fov = camera.aspect < 1 ? 42 : 35;
+  camera.updateProjectionMatrix();
+  const h = renderer.getDrawingBufferSize(new THREE.Vector2()).y;
+  uniforms.uScale.value = h / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
+}
+addEventListener('resize', resize);
+resize();
+
+(() => {
+  const c = document.getElementById('grain'), g = c.getContext('2d'), img = g.createImageData(256, 256);
+  for (let i = 0; i < img.data.length; i += 4) { const v = Math.random() * 255; img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = 255; }
+  g.putImageData(img, 0, 0);
+})();
+
+const replay = document.getElementById('replay');
+const JUMP = Number(QS.get('t')) || 0, FREEZE = QS.has('freeze');
+let t0 = performance.now() - JUMP * 1000;
+replay.addEventListener('click', () => { t0 = performance.now(); replay.classList.remove('show'); });
+requestAnimationFrame(() => document.getElementById('fade').classList.add('gone'));
+
+const PULSES = [[END + 0.6, bothW], [END + 11.4, hisW]];      // light rings out from each eye as we arrive
+function frame(now) {
+  const t = FREEZE ? JUMP : (now - t0) / 1000;
+  uniforms.uTime.value = now / 1000;
+  uniforms.uForm.value = sm(0.0, 9.0, t) * 1.4;
+  uniforms.uWaveOn.value = sm(7.5, 10.5, t) * (1 - 0.65 * sm(END - 4, END, t));   // calmer once we are close
+  let pl = 0; for (const [s, w] of PULSES) { const d = (t - s) / 2.4; if (d > 0 && d < 1) { pl = d; uniforms.uRing.value.set(w[0], w[1]); } }
+  uniforms.uPulse.value = pl;
+  ambientMat.uniforms.uOn.value = sm(1.0, 6.0, t);
+  placeCamera(t);
+  if (t > T_END - 1) replay.classList.add('show');
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+window.__eyes = { count: P.length / 3, perLevel: [0,1,2,3,4,5,6].map((l) => I.filter((v, i) => i % 4 === 3 && v === l).length), steps: LAYERS.map((l) => l.step), RATIO, N_LEVELS };
+</script>
+</body>
+</html>
